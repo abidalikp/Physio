@@ -1,9 +1,11 @@
 // ──────────────────────────────────────────────────────────────
 // views/WorkoutStudio.tsx — View 1: Live AI Pose Tracker
 //
-// CRITICAL: All high-frequency state (angles, phase, reps, fps)
-// lives in useRef. React state only updates on rep-complete,
-// pause, or "Finish Set" — never at 30 FPS.
+// CRITICAL: All high-frequency state (angles, smoothed EMA,
+// debounce timers, phase, reps, fps) lives in useRef. React state
+// only updates on discrete events: lifecycle transitions, countdown
+// ticks, phase transitions, rep completion, pause toggle, or 1Hz
+// telemetry bar sync.
 // ──────────────────────────────────────────────────────────────
 
 import {
@@ -18,18 +20,27 @@ import { calculateAngle } from '../utils/calculateAngle';
 import type { ExerciseConfig, TelemetrySnapshot } from '../types';
 import { useVoiceCoach } from '../hooks/useVoiceCoach';
 import { SaveSessionModal } from '../components/SaveSessionModal';
+import { ExerciseInfoModal } from '../components/ExerciseInfoModal';
 
-// ── Constants ──────────────────────────────────────────────────
+// ── Types & Constants ──────────────────────────────────────────
 
-const VIDEO_WIDTH  = 640;
-const VIDEO_HEIGHT = 480;
+export type WorkoutState = 'IDLE' | 'COUNTDOWN' | 'ACTIVE' | 'COMPLETED';
+
+const DEFAULT_CANVAS_W = 720;
+const DEFAULT_CANVAS_H = 1280;
+
+const COUNTDOWN_SECONDS = 5;
+const EMA_ALPHA = 0.3;
+const DEBOUNCE_MS = 250;
+const VISIBILITY_THRESHOLD = 0.6;
+const SHOULDER_PROXIMITY_RATIO = 0.5;
 
 const VISION_WASM_CDN =
   'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
 const MODEL_CDN =
   'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 
-// ── Exercise catalogue ─────────────────────────────────────────
+// ── Validated 5-exercise catalogue ─────────────────────────────
 
 export const EXERCISES: ExerciseConfig[] = [
   {
@@ -69,21 +80,21 @@ export const EXERCISES: ExerciseConfig[] = [
     id: 'cat-cow',
     name: 'Cat-Cow',
     description:
-      'On all fours, sideways to the camera. Alternate between arching your back (Cat) and dipping your belly (Cow).',
-    cameraOrientation: 'Side Profile — Face Right',
-    targetJoint: 'Shoulder-to-Hip vertical distance',
-    romThresholds: 'COW: torso flat, CAT: back arched high',
+      'On all fours, sideways to the camera. Alternate smoothly between arching your back high (Cat) and dipping your belly (Cow).',
+    cameraOrientation: 'Side Profile — On All Fours',
+    targetJoint: 'Torso Vertical Excursion (Shoulder ↔ Hip)',
+    romThresholds: 'Cow (dip) < 0.10, Cat (arch) > 0.18 (normalised)',
     profile: 'side',
     phases: ['CAT', 'COW'],
   },
   {
     id: 'dead-bugs',
-    name: 'Dead Bugs',
+    name: 'Dead Bug',
     description:
-      'Lie on your back, sideways to the camera. Extend opposite arm and leg outward, then bring them back.',
-    cameraOrientation: 'Side Profile — Face Right',
-    targetJoint: 'Knee-to-Wrist distance',
-    romThresholds: 'Contracted < 0.15, Extended > 0.35 (normalised)',
+      'Lie on your back, sideways to the camera. Start with knees in tabletop and extend one leg straight out, then return to tabletop.',
+    cameraOrientation: 'Side Profile — Lying on Back',
+    targetJoint: 'Knee Extension (Hip → Knee → Ankle)',
+    romThresholds: 'Extend leg above 155°, return to tabletop below 110°',
     profile: 'side',
     phases: ['CONTRACTED', 'EXTENDED'],
   },
@@ -106,26 +117,58 @@ const POSE_CONNECTIONS: [number, number][] = [
   [27, 29], [27, 31],
 ];
 
-const EXERCISE_LANDMARKS: number[][] = [
-  [12, 24, 26], // Hip Hinge
-  [12, 24, 26], // Glute Bridge
-  [12, 14, 16], // Wall Angels
-  [12, 24],     // Cat-Cow
-  [24, 26, 16], // Dead Bugs
-];
-
-const VISIBILITY_CHECK_LANDMARKS: number[][] = [
-  [12, 24, 26],
-  [12, 24, 26],
-  [11, 12, 14],
-  [12, 24],
-  [24, 26, 16],
-];
+const ANGLE_EXERCISE_IDS = new Set([
+  'hip-hinge',
+  'glute-bridge',
+  'wall-angels',
+  'dead-bugs',
+]);
 
 // ── Helpers ────────────────────────────────────────────────────
 
-function visible(lm: NormalizedLandmark | undefined, threshold = 0.5): boolean {
-  return !!lm && (lm.visibility ?? 0) > threshold;
+function visible(
+  lm: NormalizedLandmark | undefined,
+  threshold = VISIBILITY_THRESHOLD,
+): boolean {
+  return !!lm && (lm.visibility ?? 0) >= threshold;
+}
+
+function avgVisibility(landmarks: NormalizedLandmark[], indices: number[]): number {
+  if (indices.length === 0) return 0;
+  let sum = 0;
+  for (const idx of indices) {
+    sum += landmarks[idx]?.visibility ?? 0;
+  }
+  return sum / indices.length;
+}
+
+/**
+ * Resolve active landmarks for the current exercise.
+ * Dead Bug and Cat-Cow auto-select whichever side has higher visibility.
+ */
+function getActiveLandmarkIndices(
+  exerciseId: string,
+  landmarks: NormalizedLandmark[],
+): number[] {
+  switch (exerciseId) {
+    case 'hip-hinge':
+    case 'glute-bridge':
+      return [12, 24, 26];
+    case 'wall-angels':
+      return [12, 14, 16];
+    case 'cat-cow': {
+      const rightVis = avgVisibility(landmarks, [12, 24]);
+      const leftVis  = avgVisibility(landmarks, [11, 23]);
+      return rightVis >= leftVis ? [12, 24] : [11, 23];
+    }
+    case 'dead-bugs': {
+      const rightVis = avgVisibility(landmarks, [24, 26, 28]);
+      const leftVis  = avgVisibility(landmarks, [23, 25, 27]);
+      return rightVis >= leftVis ? [24, 26, 28] : [23, 25, 27];
+    }
+    default:
+      return [];
+  }
 }
 
 function roundRect(
@@ -157,30 +200,58 @@ interface WorkoutStudioProps {
 // ══════════════════════════════════════════════════════════════════
 
 export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps) {
-  // ── UI state ─────────────────────────────────────────────────
-  const [cameraActive, setCameraActive]           = useState(false);
-  const [selectedExercise, setSelectedExercise]   = useState(0);
-  const [loading, setLoading]                     = useState(false);
-  const [modelReady, setModelReady]               = useState(false);
-  const [initError, setInitError]                 = useState<string | null>(null);
-  const [voiceEnabled, setVoiceEnabled]           = useState(true);
-  const [showModal, setShowModal]                 = useState(false);
-  const [telemetryDisplay, setTelemetryDisplay]   = useState({ reps: 0, fps: 0, elapsed: '00:00', peakRom: 0 });
-  const [briefingShown, setBriefingShown]         = useState(true);
+  // ── UI state (event-driven only) ─────────────────────────────
+  const [workoutState, setWorkoutState]         = useState<WorkoutState>('IDLE');
+  const [countdownSec, setCountdownSec]         = useState(COUNTDOWN_SECONDS);
+  const [repCount, setRepCount]                 = useState(0);
+  const [currentPhase, setCurrentPhase]         = useState('IDLE');
+  const [isPaused, setIsPaused]                 = useState(false);
+  const [selectedExercise, setSelectedExercise] = useState(0);
+  const [loading, setLoading]                   = useState(false);
+  const [modelReady, setModelReady]             = useState(false);
+  const [initError, setInitError]               = useState<string | null>(null);
+  const [voiceEnabled, setVoiceEnabled]         = useState(true);
+  const [showInfoModal, setShowInfoModal]       = useState(false);
+  const [showSaveModal, setShowSaveModal]       = useState(false);
+  const [telemetryDisplay, setTelemetryDisplay] = useState({ fps: 0, elapsed: '00:00', peakRom: 0 });
+
+  const cameraActive = workoutState === 'COUNTDOWN' || workoutState === 'ACTIVE';
 
   // ── High-frequency refs (NEVER trigger React re-render) ──────
-  const repsRef           = useRef(0);
-  const phaseRef          = useRef('IDLE');
-  const feedbackRef       = useRef('Select an exercise and start the camera');
-  const angleRef          = useRef(0);
-  const peakRomRef        = useRef(0);
-  const lowVisibilityRef  = useRef(false);
-  const sessionStartRef   = useRef<number>(0);
-  const fpsCountRef       = useRef(0);
-  const fpsTimestampRef   = useRef(0);
-  const displayedFpsRef   = useRef(0);
-  const selectedExerciseRef = useRef(0);
+  const workoutStateRef      = useRef<WorkoutState>('IDLE');
+  const countdownEndRef      = useRef(0);
+  const lastCountdownRef     = useRef(COUNTDOWN_SECONDS);
+  const repsRef              = useRef(0);
+  const phaseRef             = useRef('IDLE');
+  const feedbackRef          = useRef('Select an exercise and tap Start Workout');
+  const angleRef             = useRef(0);
+  const smoothedAngleRef     = useRef<number | null>(null);
+  const smoothedDistRef      = useRef<number | null>(null);
+  const candidatePhaseRef    = useRef<string | null>(null);
+  const candidateSinceRef    = useRef(0);
+  const peakRomRef           = useRef(0);
+  const pausedRef            = useRef(false);
+  const sessionStartRef      = useRef(0);
+  const fpsCountRef          = useRef(0);
+  const fpsTimestampRef      = useRef(0);
+  const displayedFpsRef      = useRef(0);
+  const selectedExerciseRef  = useRef(0);
+  const targetRepsRef        = useRef(targetReps);
   const telemetryThrottleRef = useRef(0);
+
+  useEffect(() => {
+    targetRepsRef.current = targetReps;
+  }, [targetReps]);
+
+  // Lock background page scrolling while full-screen camera mode is active
+  useEffect(() => {
+    if (!cameraActive) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [cameraActive]);
 
   // ── Hardware refs ────────────────────────────────────────────
   const videoRef          = useRef<HTMLVideoElement>(null);
@@ -221,302 +292,485 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
   useEffect(() => { void initModel(); }, [initModel]);
 
   // ══════════════════════════════════════════════════════════════
-  // 2. Canvas drawing (PRESERVED — HUD always dark over video)
+  // 2. Camera stop helper & dynamic canvas sync
   // ══════════════════════════════════════════════════════════════
 
-  const drawSkeleton = useCallback((ctx: CanvasRenderingContext2D, landmarks: NormalizedLandmark[]) => {
-    const w = VIDEO_WIDTH;
-    const h = VIDEO_HEIGHT;
-    const active = new Set(EXERCISE_LANDMARKS[selectedExerciseRef.current]);
-
-    ctx.lineWidth = 3;
-    for (const [i, j] of POSE_CONNECTIONS) {
-      const a = landmarks[i];
-      const b = landmarks[j];
-      if (!visible(a) || !visible(b)) continue;
-      const isActive = active.has(i) && active.has(j);
-      ctx.strokeStyle = isActive ? '#00FF88' : 'rgba(0,255,136,0.25)';
-      ctx.beginPath();
-      ctx.moveTo(a!.x * w, a!.y * h);
-      ctx.lineTo(b!.x * w, b!.y * h);
-      ctx.stroke();
-    }
-
-    landmarks.forEach((lm, idx) => {
-      if (!visible(lm)) return;
-      const isActive = active.has(idx);
-      ctx.beginPath();
-      ctx.arc(lm.x * w, lm.y * h, isActive ? 7 : 4, 0, Math.PI * 2);
-      ctx.fillStyle = isActive ? '#00FFAA' : '#FF5555';
-      ctx.fill();
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = isActive ? 2 : 1;
-      ctx.stroke();
-    });
-
-    const exIdx = selectedExerciseRef.current;
-    if (exIdx <= 2 && angleRef.current > 0) {
-      const ids = EXERCISE_LANDMARKS[exIdx]!;
-      const pA  = landmarks[ids[0]!];
-      const vtx = landmarks[ids[1]!];
-      const pB  = landmarks[ids[2]!];
-      if (pA && vtx && pB && visible(pA) && visible(vtx) && visible(pB)) {
-        const vx = vtx.x * w;
-        const vy = vtx.y * h;
-        ctx.beginPath();
-        ctx.arc(vx, vy, 30,
-          Math.atan2(pA.y * h - vy, pA.x * w - vx),
-          Math.atan2(pB.y * h - vy, pB.x * w - vx),
-          false,
-        );
-        ctx.strokeStyle = 'rgba(255,220,68,0.65)';
-        ctx.lineWidth = 2;
-        ctx.stroke();
+  const syncCanvasDimensions = useCallback(() => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) return;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+        canvas.width  = video.videoWidth;
+        canvas.height = video.videoHeight;
       }
     }
   }, []);
 
-  const drawHUD = useCallback((ctx: CanvasRenderingContext2D) => {
+  const stopCamera = useCallback((cancelSpeech = true) => {
+    if (rafIdRef.current) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = 0;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext('2d');
+      ctx?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    }
+    if (cancelSpeech) cancel();
+    pausedRef.current = false;
+    setIsPaused(false);
+  }, [cancel]);
+
+  const handleManualStop = useCallback(() => {
+    workoutStateRef.current = 'IDLE';
+    phaseRef.current = 'IDLE';
+    setCurrentPhase('IDLE');
+    setWorkoutState('IDLE');
+    stopCamera(true);
+  }, [stopCamera]);
+
+  // ══════════════════════════════════════════════════════════════
+  // 3. Auto-finish & Manual Finish
+  // ══════════════════════════════════════════════════════════════
+
+  const triggerAutoFinish = useCallback(() => {
+    if (workoutStateRef.current === 'COMPLETED') return;
+    workoutStateRef.current = 'COMPLETED';
+    setWorkoutState('COMPLETED');
+
+    const durationSeconds = sessionStartRef.current > 0
+      ? Math.floor((Date.now() - sessionStartRef.current) / 1000)
+      : 0;
+
+    snapshotRef.current = {
+      reps:           repsRef.current,
+      peakRomAngle:   peakRomRef.current,
+      durationSeconds,
+      exerciseIdx:    selectedExerciseRef.current,
+    };
+
+    speak('Set complete! Great job');
+    stopCamera(false);
+    setShowSaveModal(true);
+  }, [speak, stopCamera]);
+
+  const handleFinishSet = useCallback(() => {
+    if (workoutStateRef.current === 'COMPLETED') return;
+    workoutStateRef.current = 'COMPLETED';
+    setWorkoutState('COMPLETED');
+
+    const durationSeconds =
+      workoutState === 'ACTIVE' && sessionStartRef.current > 0
+        ? Math.floor((Date.now() - sessionStartRef.current) / 1000)
+        : 0;
+
+    snapshotRef.current = {
+      reps:           repsRef.current,
+      peakRomAngle:   peakRomRef.current,
+      durationSeconds,
+      exerciseIdx:    selectedExerciseRef.current,
+    };
+    stopCamera(true);
+    setShowSaveModal(true);
+  }, [stopCamera, workoutState]);
+
+  // ══════════════════════════════════════════════════════════════
+  // 4. Canvas drawing (dynamic dimensions + un-mirrored HUD text)
+  // ══════════════════════════════════════════════════════════════
+
+  const drawSkeleton = useCallback(
+    (ctx: CanvasRenderingContext2D, landmarks: NormalizedLandmark[], w: number, h: number) => {
+      const exercise = EXERCISES[selectedExerciseRef.current]!;
+      const activeIds = getActiveLandmarkIndices(exercise.id, landmarks);
+      const active = new Set(activeIds);
+
+      ctx.lineWidth = Math.max(3, Math.round(w / 180));
+      for (const [i, j] of POSE_CONNECTIONS) {
+        const a = landmarks[i];
+        const b = landmarks[j];
+        if (!visible(a, 0.5) || !visible(b, 0.5)) continue;
+        const isActive = active.has(i) && active.has(j);
+        ctx.strokeStyle = isActive ? '#00FF88' : 'rgba(0,255,136,0.28)';
+        ctx.beginPath();
+        ctx.moveTo(a!.x * w, a!.y * h);
+        ctx.lineTo(b!.x * w, b!.y * h);
+        ctx.stroke();
+      }
+
+      const baseRadius = Math.max(4, Math.round(w / 140));
+      landmarks.forEach((lm, idx) => {
+        if (!visible(lm, 0.5)) return;
+        const isActive = active.has(idx);
+        ctx.beginPath();
+        ctx.arc(lm.x * w, lm.y * h, isActive ? baseRadius + 3 : baseRadius, 0, Math.PI * 2);
+        ctx.fillStyle = isActive ? '#00FFAA' : '#FF5555';
+        ctx.fill();
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = isActive ? 2 : 1;
+        ctx.stroke();
+      });
+
+      if (ANGLE_EXERCISE_IDS.has(exercise.id) && angleRef.current > 0 && activeIds.length >= 3) {
+        const pA  = landmarks[activeIds[0]!];
+        const vtx = landmarks[activeIds[1]!];
+        const pB  = landmarks[activeIds[2]!];
+        if (pA && vtx && pB && visible(pA, 0.5) && visible(vtx, 0.5) && visible(pB, 0.5)) {
+          const vx = vtx.x * w;
+          const vy = vtx.y * h;
+          ctx.beginPath();
+          ctx.arc(
+            vx, vy, Math.max(28, Math.round(w / 20)),
+            Math.atan2(pA.y * h - vy, pA.x * w - vx),
+            Math.atan2(pB.y * h - vy, pB.x * w - vx),
+            false,
+          );
+          ctx.strokeStyle = 'rgba(255,220,68,0.75)';
+          ctx.lineWidth = 3;
+          ctx.stroke();
+        }
+      }
+    },
+    [],
+  );
+
+  const drawHUD = useCallback((ctx: CanvasRenderingContext2D, w: number, h: number) => {
     const exercise = EXERCISES[selectedExerciseRef.current]!;
-    const w = VIDEO_WIDTH;
-    const h = VIDEO_HEIGHT;
 
-    const grad = ctx.createLinearGradient(0, 0, 0, 72);
-    grad.addColorStop(0, 'rgba(0,0,0,0.88)');
-    grad.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, w, 72);
+    // Canvas is CSS-mirrored via scale-x-[-1]; flip X back inside drawHUD
+    // so text labels render forward and readable.
+    ctx.save();
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
 
-    ctx.fillStyle = '#00FF88';
-    ctx.font = 'bold 18px Inter, system-ui, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText(exercise.name, 16, 12);
+    const fontScale = Math.max(1, w / 640);
+    // Reserve space at bottom for the full-screen telemetry + action button dock
+    const safeBottomY = Math.round(h * 0.78);
 
-    const phase = phaseRef.current;
-    const phaseColor =
-      phase === 'IDLE' ? '#888888'
-      : (phase === 'UP' || phase === 'EXTENDED' || phase === 'CAT') ? '#FFDD44'
-      : '#00BBFF';
-    ctx.fillStyle = phaseColor;
-    ctx.font = '600 13px Inter, system-ui, sans-serif';
-    ctx.fillText(`▸ ${phase}`, 16, 38);
-
-    ctx.fillStyle = 'rgba(255,255,255,0.35)';
-    ctx.font = '500 11px Inter, system-ui, sans-serif';
-    ctx.fillText(`${displayedFpsRef.current} fps`, 16, 56);
-
-    ctx.textAlign = 'right';
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = 'bold 36px Inter, system-ui, sans-serif';
-    ctx.fillText(`${repsRef.current}`, w - 16, 6);
-    ctx.fillStyle = '#888888';
-    ctx.font = '500 11px Inter, system-ui, sans-serif';
-    ctx.fillText(`/ ${targetReps} REPS`, w - 16, 46);
-
-    const exIdx = selectedExerciseRef.current;
-    if (angleRef.current > 0 && exIdx <= 2) {
-      const pillW = 110;
-      const pillH = 32;
-      const pillX = 12;
-      const pillY = h - 60;
-      ctx.fillStyle = 'rgba(0,0,0,0.65)';
-      roundRect(ctx, pillX, pillY, pillW, pillH, 8);
+    // Live angle pill (above bottom dock, left)
+    if (
+      workoutStateRef.current === 'ACTIVE' &&
+      ANGLE_EXERCISE_IDS.has(exercise.id) &&
+      angleRef.current > 0
+    ) {
+      const pillW = Math.round(112 * fontScale);
+      const pillH = Math.round(36 * fontScale);
+      const pillX = 16;
+      const pillY = safeBottomY - pillH - 8;
+      ctx.fillStyle = 'rgba(0,0,0,0.68)';
+      roundRect(ctx, pillX, pillY, pillW, pillH, 10);
       ctx.fill();
       ctx.fillStyle = '#00DDFF';
-      ctx.font = 'bold 18px Inter, system-ui, sans-serif';
+      ctx.font = `bold ${Math.round(18 * fontScale)}px Inter, system-ui, sans-serif`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(`${angleRef.current.toFixed(1)}°`, pillX + 12, pillY + pillH / 2);
     }
 
-    if (lowVisibilityRef.current) {
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.85)';
-      ctx.fillRect(0, h - 86, w, 30);
-      ctx.fillStyle = '#000000';
-      ctx.font = 'bold 13px Inter, system-ui, sans-serif';
+    // Live coaching cue pill (centered above bottom dock)
+    if (feedbackRef.current) {
+      const cueH = Math.round(34 * fontScale);
+      const cueY = safeBottomY;
+      const cueW = Math.min(w - 32, Math.round(460 * fontScale));
+      const cueX = (w - cueW) / 2;
+      ctx.fillStyle = 'rgba(0,0,0,0.62)';
+      roundRect(ctx, cueX, cueY, cueW, cueH, 10);
+      ctx.fill();
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `600 ${Math.round(13 * fontScale)}px Inter, system-ui, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('⚠️  Step back: Keep shoulder, hip & knee clearly in frame', w / 2, h - 71);
+      ctx.fillText(feedbackRef.current, w / 2, cueY + cueH / 2, cueW - 20);
     }
 
-    const barH = 36;
-    const barY = h - barH;
-    const gradBot = ctx.createLinearGradient(0, barY - 10, 0, h);
-    gradBot.addColorStop(0, 'rgba(0,0,0,0)');
-    gradBot.addColorStop(0.3, 'rgba(0,0,0,0.82)');
-    ctx.fillStyle = gradBot;
-    ctx.fillRect(0, barY - 10, w, barH + 10);
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = '500 13px Inter, system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(feedbackRef.current, w / 2, barY + barH / 2);
-  }, [targetReps]);
+    ctx.restore();
+  }, []);
 
   // ══════════════════════════════════════════════════════════════
-  // 3. Exercise state machines (PRESERVED)
+  // 5. Exercise state machines (EMA α=0.3 + 250ms debounce)
   // ══════════════════════════════════════════════════════════════
 
-  const processExercise = useCallback((landmarks: NormalizedLandmark[]) => {
-    const idx = selectedExerciseRef.current;
+  const commitPhaseTransition = useCallback(
+    (targetPhase: string | null, completionFrom: string, completionTo: string) => {
+      if (targetPhase === null || targetPhase === phaseRef.current) {
+        candidatePhaseRef.current = null;
+        candidateSinceRef.current = 0;
+        return;
+      }
 
-    const checkLandmarks = VISIBILITY_CHECK_LANDMARKS[idx] ?? [];
-    lowVisibilityRef.current = checkLandmarks.some((li) => !visible(landmarks[li]));
+      const nowMs = performance.now();
+      if (candidatePhaseRef.current !== targetPhase) {
+        candidatePhaseRef.current = targetPhase;
+        candidateSinceRef.current = nowMs;
+        return;
+      }
 
-    switch (idx) {
-      case 0: {
-        const shoulder = landmarks[12];
-        const hip      = landmarks[24];
-        const knee     = landmarks[26];
-        if (!visible(shoulder) || !visible(hip) || !visible(knee)) {
-          feedbackRef.current = 'Stand sideways so your right shoulder, hip & knee are visible';
-          return;
-        }
-        const angle = calculateAngle(shoulder!, hip!, knee!);
-        angleRef.current = angle;
-        if (angle > peakRomRef.current) peakRomRef.current = angle;
+      // Must remain past the threshold continuously for >= 250ms
+      if (nowMs - candidateSinceRef.current >= DEBOUNCE_MS) {
         const prev = phaseRef.current;
-        if (angle > 160) {
-          phaseRef.current = 'UP';
-          feedbackRef.current = 'Standing tall — now hinge forward at the hips';
-        } else if (angle < 120) {
-          phaseRef.current = 'DOWN';
-          feedbackRef.current = 'Good hinge! Return to standing';
-        } else {
-          feedbackRef.current = angle > 140 ? 'Hinge deeper…' : 'Almost there — stand up straight';
+        phaseRef.current = targetPhase;
+        setCurrentPhase(targetPhase);
+        candidatePhaseRef.current = null;
+        candidateSinceRef.current = 0;
+
+        if (prev === completionFrom && phaseRef.current === completionTo) {
+          repsRef.current += 1;
+          setRepCount(repsRef.current);
+
+          if (repsRef.current >= targetRepsRef.current) {
+            triggerAutoFinish();
+          } else {
+            speak(String(repsRef.current));
+          }
         }
-        if (prev === 'DOWN' && phaseRef.current === 'UP') {
-          repsRef.current++;
-          speak(String(repsRef.current));
-          speak('Good depth, stand up');
-        }
-        break;
       }
-      case 1: {
-        const shoulder = landmarks[12];
-        const hip      = landmarks[24];
-        const knee     = landmarks[26];
-        if (!visible(shoulder) || !visible(hip) || !visible(knee)) {
-          feedbackRef.current = 'Lie on your back — position the camera to see your right side';
-          return;
+    },
+    [speak, triggerAutoFinish],
+  );
+
+  const processExercise = useCallback(
+    (landmarks: NormalizedLandmark[]) => {
+      if (workoutStateRef.current !== 'ACTIVE') return;
+
+      const exercise = EXERCISES[selectedExerciseRef.current]!;
+
+      switch (exercise.id) {
+        // ── Standing Hip Hinge ─────────────────────────────────
+        case 'hip-hinge': {
+          const shoulder = landmarks[12];
+          const hip      = landmarks[24];
+          const knee     = landmarks[26];
+          if (!visible(shoulder) || !visible(hip) || !visible(knee)) {
+            feedbackRef.current = 'Stand sideways so right shoulder, hip & knee are visible';
+            candidatePhaseRef.current = null;
+            return;
+          }
+
+          const rawAngle = calculateAngle(shoulder!, hip!, knee!);
+          const smoothed =
+            smoothedAngleRef.current === null
+              ? rawAngle
+              : EMA_ALPHA * rawAngle + (1 - EMA_ALPHA) * smoothedAngleRef.current;
+          smoothedAngleRef.current = smoothed;
+          angleRef.current = smoothed;
+          if (smoothed > peakRomRef.current) peakRomRef.current = smoothed;
+
+          let targetPhase: string | null = null;
+          if (smoothed > 160) {
+            targetPhase = 'UP';
+            feedbackRef.current = 'Standing tall — hinge forward at the hips';
+          } else if (smoothed < 120) {
+            targetPhase = 'DOWN';
+            feedbackRef.current = 'Good hinge! Return to standing';
+          } else {
+            feedbackRef.current =
+              smoothed > 140 ? 'Hinge deeper…' : 'Almost there — stand up straight';
+          }
+
+          commitPhaseTransition(targetPhase, 'DOWN', 'UP');
+          break;
         }
-        const angle = calculateAngle(shoulder!, hip!, knee!);
-        angleRef.current = angle;
-        if (angle > peakRomRef.current) peakRomRef.current = angle;
-        const prev = phaseRef.current;
-        if (angle > 160) {
-          phaseRef.current = 'UP';
-          feedbackRef.current = 'Hips high! Hold, then lower slowly';
-        } else if (angle < 130) {
-          phaseRef.current = 'DOWN';
-          feedbackRef.current = 'Resting — push hips up toward the ceiling';
-        } else {
-          feedbackRef.current = 'Keep pushing up…';
+
+        // ── Glute Bridge ───────────────────────────────────────
+        case 'glute-bridge': {
+          const shoulder = landmarks[12];
+          const hip      = landmarks[24];
+          const knee     = landmarks[26];
+          if (!visible(shoulder) || !visible(hip) || !visible(knee)) {
+            feedbackRef.current = 'Lie on your back — camera facing your right side';
+            candidatePhaseRef.current = null;
+            return;
+          }
+
+          const rawAngle = calculateAngle(shoulder!, hip!, knee!);
+          const smoothed =
+            smoothedAngleRef.current === null
+              ? rawAngle
+              : EMA_ALPHA * rawAngle + (1 - EMA_ALPHA) * smoothedAngleRef.current;
+          smoothedAngleRef.current = smoothed;
+          angleRef.current = smoothed;
+          if (smoothed > peakRomRef.current) peakRomRef.current = smoothed;
+
+          let targetPhase: string | null = null;
+          if (smoothed > 160) {
+            targetPhase = 'UP';
+            feedbackRef.current = 'Hips high! Hold, then lower slowly';
+          } else if (smoothed < 130) {
+            targetPhase = 'DOWN';
+            feedbackRef.current = 'Resting — push hips up toward the ceiling';
+          } else {
+            feedbackRef.current = 'Keep pushing up…';
+          }
+
+          commitPhaseTransition(targetPhase, 'UP', 'DOWN');
+          break;
         }
-        if (prev === 'UP' && phaseRef.current === 'DOWN') {
-          repsRef.current++;
-          speak(String(repsRef.current));
+
+        // ── Wall Angels ────────────────────────────────────────
+        case 'wall-angels': {
+          const shoulder = landmarks[12];
+          const elbow    = landmarks[14];
+          const wrist    = landmarks[16];
+          if (!visible(shoulder) || !visible(elbow) || !visible(wrist)) {
+            feedbackRef.current = 'Face the camera — keep your right arm clearly visible';
+            candidatePhaseRef.current = null;
+            return;
+          }
+
+          const rawAngle = calculateAngle(shoulder!, elbow!, wrist!);
+          const smoothed =
+            smoothedAngleRef.current === null
+              ? rawAngle
+              : EMA_ALPHA * rawAngle + (1 - EMA_ALPHA) * smoothedAngleRef.current;
+          smoothedAngleRef.current = smoothed;
+          angleRef.current = smoothed;
+          if (smoothed > peakRomRef.current) peakRomRef.current = smoothed;
+
+          let targetPhase: string | null = null;
+          if (smoothed > 150) {
+            targetPhase = 'UP';
+            feedbackRef.current = 'Arms extended! Slowly bend elbows down';
+          } else if (smoothed < 100) {
+            targetPhase = 'DOWN';
+            feedbackRef.current = 'Elbows bent — slide arms up the wall';
+          } else {
+            feedbackRef.current = 'Keep moving…';
+          }
+
+          commitPhaseTransition(targetPhase, 'UP', 'DOWN');
+          break;
         }
-        break;
+
+        // ── Cat-Cow (side-profile quadruped torso excursion) ───
+        case 'cat-cow': {
+          const [sIdx, hIdx] = getActiveLandmarkIndices('cat-cow', landmarks);
+          const shoulder = landmarks[sIdx!];
+          const hip      = landmarks[hIdx!];
+          if (!visible(shoulder) || !visible(hip)) {
+            feedbackRef.current = 'On all fours — show your side profile';
+            candidatePhaseRef.current = null;
+            return;
+          }
+
+          const rawYDist = Math.abs(hip!.y - shoulder!.y);
+          const smoothedYDist =
+            smoothedDistRef.current === null
+              ? rawYDist
+              : EMA_ALPHA * rawYDist + (1 - EMA_ALPHA) * smoothedDistRef.current;
+          smoothedDistRef.current = smoothedYDist;
+          angleRef.current = 0;
+
+          let targetPhase: string | null = null;
+          if (smoothedYDist < 0.10) {
+            targetPhase = 'COW';
+            feedbackRef.current = 'Cow — belly dipped. Now arch your back up';
+          } else if (smoothedYDist > 0.18) {
+            targetPhase = 'CAT';
+            feedbackRef.current = 'Cat — back arched! Now dip your belly down';
+          } else {
+            feedbackRef.current = 'Transition smoothly between Cat & Cow…';
+          }
+
+          commitPhaseTransition(targetPhase, 'CAT', 'COW');
+          break;
+        }
+
+        // ── Dead Bug (sagittal Hip → Knee → Ankle, auto-side) ──
+        case 'dead-bugs': {
+          const [hIdx, kIdx, aIdx] = getActiveLandmarkIndices('dead-bugs', landmarks);
+          const hip   = landmarks[hIdx!];
+          const knee  = landmarks[kIdx!];
+          const ankle = landmarks[aIdx!];
+          if (!visible(hip) || !visible(knee) || !visible(ankle)) {
+            feedbackRef.current = 'Lie sideways so hip, knee & ankle are visible';
+            candidatePhaseRef.current = null;
+            return;
+          }
+
+          const rawAngle = calculateAngle(hip!, knee!, ankle!);
+          const smoothed =
+            smoothedAngleRef.current === null
+              ? rawAngle
+              : EMA_ALPHA * rawAngle + (1 - EMA_ALPHA) * smoothedAngleRef.current;
+          smoothedAngleRef.current = smoothed;
+          angleRef.current = smoothed;
+          if (smoothed > peakRomRef.current) peakRomRef.current = smoothed;
+
+          let targetPhase: string | null = null;
+          if (smoothed < 110) {
+            targetPhase = 'CONTRACTED';
+            feedbackRef.current = 'Tabletop bent — extend leg straight out';
+          } else if (smoothed > 155) {
+            targetPhase = 'EXTENDED';
+            feedbackRef.current = 'Leg extended! Return knee to tabletop';
+          } else {
+            feedbackRef.current = 'Keep moving smoothly…';
+          }
+
+          commitPhaseTransition(targetPhase, 'EXTENDED', 'CONTRACTED');
+          break;
+        }
       }
-      case 2: {
-        const shoulder = landmarks[12];
-        const elbow    = landmarks[14];
-        const wrist    = landmarks[16];
-        if (!visible(shoulder) || !visible(elbow) || !visible(wrist)) {
-          feedbackRef.current = 'Face the camera — make sure your right arm is visible';
-          return;
-        }
-        const angle = calculateAngle(shoulder!, elbow!, wrist!);
-        angleRef.current = angle;
-        if (angle > peakRomRef.current) peakRomRef.current = angle;
-        const prev = phaseRef.current;
-        if (angle > 150) {
-          phaseRef.current = 'UP';
-          feedbackRef.current = 'Arms extended! Now slowly bend elbows down';
-        } else if (angle < 100) {
-          phaseRef.current = 'DOWN';
-          feedbackRef.current = 'Elbows bent — slide arms up the wall';
-        } else {
-          feedbackRef.current = 'Keep moving…';
-        }
-        if (prev === 'UP' && phaseRef.current === 'DOWN') {
-          repsRef.current++;
-          speak(String(repsRef.current));
-        }
-        break;
-      }
-      case 3: {
-        const shoulder = landmarks[12];
-        const hip      = landmarks[24];
-        if (!visible(shoulder) || !visible(hip)) {
-          feedbackRef.current = 'Get on all fours — camera on your right side';
-          return;
-        }
-        const yDist = Math.abs(hip!.y - shoulder!.y);
-        angleRef.current = 0;
-        const prev = phaseRef.current;
-        if (yDist < 0.10) {
-          phaseRef.current = 'COW';
-          feedbackRef.current = 'Cow — belly dropping. Now arch your back up';
-        } else if (yDist > 0.18) {
-          phaseRef.current = 'CAT';
-          feedbackRef.current = 'Cat — back arched! Now let your belly drop';
-        } else {
-          feedbackRef.current = 'Transition between Cat and Cow…';
-        }
-        if (prev === 'CAT' && phaseRef.current === 'COW') {
-          repsRef.current++;
-          speak(String(repsRef.current));
-        }
-        break;
-      }
-      case 4: {
-        const hip   = landmarks[24];
-        const knee  = landmarks[26];
-        const wrist = landmarks[16];
-        if (!visible(hip) || !visible(knee) || !visible(wrist)) {
-          feedbackRef.current = 'Lie on your back — position camera to see your right side';
-          return;
-        }
-        const dist = Math.hypot(knee!.x - wrist!.x, knee!.y - wrist!.y);
-        angleRef.current = 0;
-        const prev = phaseRef.current;
-        if (dist < 0.15) {
-          phaseRef.current = 'CONTRACTED';
-          feedbackRef.current = 'Contracted — now extend opposite arm & leg outward';
-        } else if (dist > 0.35) {
-          phaseRef.current = 'EXTENDED';
-          feedbackRef.current = 'Fully extended! Bring limbs back to centre';
-        } else {
-          feedbackRef.current = 'Keep moving…';
-        }
-        if (prev === 'EXTENDED' && phaseRef.current === 'CONTRACTED') {
-          repsRef.current++;
-          speak(String(repsRef.current));
-        }
-        break;
-      }
-    }
-  }, [speak]);
+    },
+    [commitPhaseTransition],
+  );
 
   // ══════════════════════════════════════════════════════════════
-  // 4. requestAnimationFrame render loop (PRESERVED)
+  // 6. requestAnimationFrame render loop (useRef-based)
   // ══════════════════════════════════════════════════════════════
 
   const renderLoop = useCallback(() => {
+    const state = workoutStateRef.current;
+    if (state !== 'COUNTDOWN' && state !== 'ACTIVE') return;
+
     const video          = videoRef.current;
     const canvas         = canvasRef.current;
     const poseLandmarker = poseLandmarkerRef.current;
+
+    // ── Countdown tick management (runs even while frames warm up) ──
+    if (state === 'COUNTDOWN') {
+      const remainingMs = countdownEndRef.current - Date.now();
+      const sec = Math.max(0, Math.ceil(remainingMs / 1000));
+      if (sec <= 0) {
+        workoutStateRef.current   = 'ACTIVE';
+        sessionStartRef.current   = Date.now();
+        phaseRef.current          = 'IDLE';
+        smoothedAngleRef.current  = null;
+        smoothedDistRef.current   = null;
+        candidatePhaseRef.current = null;
+        candidateSinceRef.current = 0;
+        feedbackRef.current       = 'Begin! Move with steady control';
+        setCurrentPhase('IDLE');
+        setWorkoutState('ACTIVE');
+        setCountdownSec(0);
+        speak('Begin');
+      } else if (sec !== lastCountdownRef.current) {
+        lastCountdownRef.current = sec;
+        setCountdownSec(sec);
+        if (sec === 3 || sec === 2 || sec === 1) {
+          speak(String(sec));
+        }
+      }
+    }
 
     if (!video || !canvas || !poseLandmarker || video.readyState < 2) {
       rafIdRef.current = requestAnimationFrame(renderLoop);
       return;
     }
 
+    // Keep canvas resolution synced to video stream dimensions
+    syncCanvasDimensions();
+
+    const w = canvas.width;
+    const h = canvas.height;
     const ctx = canvas.getContext('2d')!;
-    ctx.clearRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
+    ctx.clearRect(0, 0, w, h);
 
     const now = video.currentTime;
     if (now !== lastVideoTimeRef.current) {
@@ -525,7 +779,7 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
       fpsCountRef.current++;
       const elapsed = performance.now() - fpsTimestampRef.current;
       if (elapsed >= 1000) {
-        displayedFpsRef.current = Math.round(fpsCountRef.current * 1000 / elapsed);
+        displayedFpsRef.current = Math.round((fpsCountRef.current * 1000) / elapsed);
         fpsCountRef.current = 0;
         fpsTimestampRef.current = performance.now();
       }
@@ -533,36 +787,80 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
       const results = poseLandmarker.detectForVideo(video, performance.now());
       if (results.landmarks && results.landmarks.length > 0) {
         const lm = results.landmarks[0]!;
-        drawSkeleton(ctx, lm);
-        processExercise(lm);
-      } else {
-        feedbackRef.current = 'No pose detected — adjust your position';
-        lowVisibilityRef.current = false;
+        drawSkeleton(ctx, lm, w, h);
+
+        // Rep state machine NEVER runs during COUNTDOWN
+        if (workoutStateRef.current === 'ACTIVE') {
+          const exercise = EXERCISES[selectedExerciseRef.current]!;
+          const activeIds = getActiveLandmarkIndices(exercise.id, lm);
+
+          // Proximity lockout: shoulder pixel distance > 50% of canvas width
+          const lShoulder = lm[11];
+          const rShoulder = lm[12];
+          const shouldersPresent =
+            !!lShoulder && !!rShoulder &&
+            (lShoulder.visibility ?? 0) > 0.3 &&
+            (rShoulder.visibility ?? 0) > 0.3;
+          const shoulderWidthPx = shouldersPresent
+            ? Math.hypot((lShoulder.x - rShoulder.x) * w, (lShoulder.y - rShoulder.y) * h)
+            : 0;
+          const tooClose = shoulderWidthPx > w * SHOULDER_PROXIMITY_RATIO;
+
+          // Active landmark visibility gate (< 0.6)
+          const lowVisibility = activeIds.some((id) => !visible(lm[id], VISIBILITY_THRESHOLD));
+
+          if (tooClose || lowVisibility) {
+            candidatePhaseRef.current = null;
+            candidateSinceRef.current = 0;
+            feedbackRef.current = 'Paused: Step back';
+            if (!pausedRef.current) {
+              pausedRef.current = true;
+              setIsPaused(true);
+            }
+          } else {
+            if (pausedRef.current) {
+              pausedRef.current = false;
+              setIsPaused(false);
+            }
+            processExercise(lm);
+          }
+        } else if (workoutStateRef.current === 'COUNTDOWN') {
+          feedbackRef.current = 'Get into position — rep counting starts after countdown';
+        }
+      } else if (workoutStateRef.current === 'ACTIVE') {
+        candidatePhaseRef.current = null;
+        candidateSinceRef.current = 0;
+        feedbackRef.current = 'Paused: Step back';
+        if (!pausedRef.current) {
+          pausedRef.current = true;
+          setIsPaused(true);
+        }
       }
     }
 
-    drawHUD(ctx);
+    drawHUD(ctx, w, h);
 
-    // Throttled React telemetry sync — max once per second
+    // Throttled 1Hz telemetry bar sync (only while ACTIVE)
     const nowMs = performance.now();
-    if (nowMs - telemetryThrottleRef.current > 1000) {
+    if (workoutStateRef.current === 'ACTIVE' && nowMs - telemetryThrottleRef.current > 1000) {
       telemetryThrottleRef.current = nowMs;
-      const elapsedSec = Math.floor((Date.now() - sessionStartRef.current) / 1000);
+      const elapsedSec = Math.max(0, Math.floor((Date.now() - sessionStartRef.current) / 1000));
       const mins = Math.floor(elapsedSec / 60).toString().padStart(2, '0');
       const secs = (elapsedSec % 60).toString().padStart(2, '0');
       setTelemetryDisplay({
-        reps:    repsRef.current,
         fps:     displayedFpsRef.current,
         elapsed: `${mins}:${secs}`,
         peakRom: peakRomRef.current,
       });
     }
 
-    rafIdRef.current = requestAnimationFrame(renderLoop);
-  }, [drawSkeleton, drawHUD, processExercise]);
+    if (workoutStateRef.current === 'COUNTDOWN' || workoutStateRef.current === 'ACTIVE') {
+      rafIdRef.current = requestAnimationFrame(renderLoop);
+    }
+  }, [drawSkeleton, drawHUD, processExercise, speak, syncCanvasDimensions]);
 
   // ══════════════════════════════════════════════════════════════
-  // 5. Camera start / stop (PRESERVED)
+  // 7. Camera start & cleanup
   // ══════════════════════════════════════════════════════════════
 
   const startCamera = useCallback(async () => {
@@ -572,132 +870,175 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: VIDEO_WIDTH }, height: { ideal: VIDEO_HEIGHT }, facingMode: 'user' },
+        video: {
+          facingMode: 'user',
+          width:  { ideal: DEFAULT_CANVAS_W },
+          height: { ideal: DEFAULT_CANVAS_H },
+        },
         audio: false,
       });
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
+        syncCanvasDimensions();
       }
-      repsRef.current          = 0;
-      phaseRef.current         = 'IDLE';
-      feedbackRef.current      = 'Camera started — get into position';
-      angleRef.current         = 0;
-      peakRomRef.current       = 0;
-      lastVideoTimeRef.current = -1;
-      lowVisibilityRef.current = false;
-      sessionStartRef.current  = Date.now();
-      fpsCountRef.current      = 0;
-      fpsTimestampRef.current  = performance.now();
 
-      setBriefingShown(false);
-      setCameraActive(true);
+      // Reset all tracking refs before entering COUNTDOWN
+      repsRef.current           = 0;
+      phaseRef.current          = 'IDLE';
+      feedbackRef.current       = 'Step back into frame…';
+      angleRef.current          = 0;
+      smoothedAngleRef.current  = null;
+      smoothedDistRef.current   = null;
+      candidatePhaseRef.current = null;
+      candidateSinceRef.current = 0;
+      peakRomRef.current        = 0;
+      pausedRef.current         = false;
+      lastVideoTimeRef.current  = -1;
+      fpsCountRef.current       = 0;
+      fpsTimestampRef.current   = performance.now();
+      countdownEndRef.current   = Date.now() + COUNTDOWN_SECONDS * 1000;
+      lastCountdownRef.current  = COUNTDOWN_SECONDS;
+      workoutStateRef.current   = 'COUNTDOWN';
+
+      setRepCount(0);
+      setCurrentPhase('IDLE');
+      setIsPaused(false);
+      setCountdownSec(COUNTDOWN_SECONDS);
+      setTelemetryDisplay({ fps: 0, elapsed: '00:00', peakRom: 0 });
+      setWorkoutState('COUNTDOWN');
+
+      speak('Step back into frame');
       rafIdRef.current = requestAnimationFrame(renderLoop);
     } catch (err) {
       console.error('Camera error:', err);
+      workoutStateRef.current = 'IDLE';
+      setWorkoutState('IDLE');
       feedbackRef.current = 'Camera access denied. Check browser permissions.';
     }
-  }, [initModel, renderLoop]);
+  }, [initModel, renderLoop, speak, syncCanvasDimensions]);
 
-  const stopCamera = useCallback(() => {
-    if (rafIdRef.current) { cancelAnimationFrame(rafIdRef.current); rafIdRef.current = 0; }
-    if (streamRef.current) { streamRef.current.getTracks().forEach((t) => t.stop()); streamRef.current = null; }
-    if (videoRef.current)  { videoRef.current.srcObject = null; }
-    if (canvasRef.current) { canvasRef.current.getContext('2d')?.clearRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT); }
-    cancel();
-    setCameraActive(false);
-  }, [cancel]);
-
+  // Cleanup on unmount
   useEffect(() => {
     return () => {
+      workoutStateRef.current = 'IDLE';
       if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
       if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
     };
   }, []);
 
+  // Release hardware when browser tab is backgrounded
   useEffect(() => {
-    const handleVisibility = () => { if (document.hidden && cameraActive) stopCamera(); };
+    const handleVisibility = () => {
+      if (document.hidden && (workoutStateRef.current === 'COUNTDOWN' || workoutStateRef.current === 'ACTIVE')) {
+        workoutStateRef.current = 'IDLE';
+        phaseRef.current = 'IDLE';
+        setCurrentPhase('IDLE');
+        setWorkoutState('IDLE');
+        stopCamera(true);
+      }
+    };
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [cameraActive, stopCamera]);
-
-  // ══════════════════════════════════════════════════════════════
-  // 6. Finish set
-  // ══════════════════════════════════════════════════════════════
-
-  const handleFinishSet = useCallback(() => {
-    const durationSeconds = Math.floor((Date.now() - sessionStartRef.current) / 1000);
-    snapshotRef.current = {
-      reps:           repsRef.current,
-      peakRomAngle:   peakRomRef.current,
-      durationSeconds,
-      exerciseIdx:    selectedExerciseRef.current,
-    };
-    stopCamera();
-    setShowModal(true);
   }, [stopCamera]);
+
+  // ══════════════════════════════════════════════════════════════
+  // 8. Modal & Exercise handlers
+  // ══════════════════════════════════════════════════════════════
+
+  const resetToIdle = useCallback(() => {
+    setShowSaveModal(false);
+    snapshotRef.current      = null;
+    repsRef.current          = 0;
+    phaseRef.current         = 'IDLE';
+    peakRomRef.current       = 0;
+    smoothedAngleRef.current = null;
+    smoothedDistRef.current  = null;
+    workoutStateRef.current  = 'IDLE';
+    setRepCount(0);
+    setCurrentPhase('IDLE');
+    setWorkoutState('IDLE');
+  }, []);
 
   const handleSaveSession = useCallback((pain: number, notes: string) => {
     if (snapshotRef.current) onSessionSaved(pain, notes, snapshotRef.current);
-    setShowModal(false);
-    setBriefingShown(true);
-    snapshotRef.current = null;
-    repsRef.current = 0;
-    peakRomRef.current = 0;
-  }, [onSessionSaved]);
+    resetToIdle();
+  }, [onSessionSaved, resetToIdle]);
 
   const handleDiscardSession = useCallback(() => {
-    setShowModal(false);
-    setBriefingShown(true);
-    snapshotRef.current = null;
-    repsRef.current = 0;
-    peakRomRef.current = 0;
-  }, []);
-
-  // ══════════════════════════════════════════════════════════════
-  // 7. Exercise change
-  // ══════════════════════════════════════════════════════════════
+    resetToIdle();
+  }, [resetToIdle]);
 
   const handleExerciseChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
     const idx = Number(e.target.value);
+    if (Number.isNaN(idx) || !EXERCISES[idx]) return;
     setSelectedExercise(idx);
     selectedExerciseRef.current = idx;
-    repsRef.current    = 0;
-    phaseRef.current   = 'IDLE';
-    angleRef.current   = 0;
-    peakRomRef.current = 0;
-    feedbackRef.current = `Ready for ${EXERCISES[idx]!.name}`;
-    if (!cameraActive) setBriefingShown(true);
-  }, [cameraActive]);
+    repsRef.current           = 0;
+    phaseRef.current          = 'IDLE';
+    angleRef.current          = 0;
+    smoothedAngleRef.current  = null;
+    smoothedDistRef.current   = null;
+    candidatePhaseRef.current = null;
+    candidateSinceRef.current = 0;
+    peakRomRef.current        = 0;
+    feedbackRef.current       = `Ready for ${EXERCISES[idx]!.name}`;
+    setRepCount(0);
+    setCurrentPhase('IDLE');
+  }, []);
 
   // ══════════════════════════════════════════════════════════════
-  // 8. Render
+  // 9. Render
   // ══════════════════════════════════════════════════════════════
 
   const currentExercise = EXERCISES[selectedExercise]!;
+  const phaseLabel =
+    workoutState === 'COUNTDOWN'
+      ? 'SETUP'
+      : isPaused
+        ? 'Paused'
+        : currentPhase;
 
   return (
-    <div className="flex flex-col items-center gap-5 pb-8">
-      {/* Exercise selector row */}
-      <div className="w-full max-w-[680px] flex flex-wrap items-center gap-3">
+    <div className="flex flex-col items-center gap-4 pb-8">
+      {/* Exercise selector + ⓘ info icon + voice coach */}
+      <div className="w-full max-w-2xl flex flex-wrap items-center gap-2.5">
         <select
           value={selectedExercise}
           onChange={handleExerciseChange}
+          disabled={cameraActive}
           className="bg-white dark:bg-gray-800
                      border border-slate-300 dark:border-gray-700
                      text-slate-800 dark:text-gray-200
+                     disabled:opacity-60 disabled:cursor-not-allowed
                      text-sm rounded-xl px-4 py-2.5
                      focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600
-                     outline-none cursor-pointer flex-1 min-w-[200px]"
+                     outline-none cursor-pointer flex-1 min-w-[180px]"
         >
           {EXERCISES.map((ex, i) => (
             <option key={ex.id} value={i}>{ex.name}</option>
           ))}
         </select>
 
+        {/* Info modal trigger */}
+        <button
+          type="button"
+          onClick={() => setShowInfoModal(true)}
+          aria-label={`View ${currentExercise.name} setup instructions`}
+          title="Exercise setup & ROM guide"
+          className="w-10 h-10 shrink-0 rounded-full flex items-center justify-center
+                     bg-white dark:bg-gray-800 hover:bg-slate-100 dark:hover:bg-gray-700
+                     border border-slate-300 dark:border-gray-700
+                     text-slate-700 dark:text-gray-200 font-semibold text-base
+                     transition-colors shadow-sm"
+        >
+          ⓘ
+        </button>
+
         {/* Voice coach toggle */}
         <button
+          type="button"
           onClick={() => setVoiceEnabled((v) => !v)}
           className={`flex items-center gap-2 text-sm font-medium px-3 py-2.5 rounded-xl
                       border transition-colors ${
@@ -707,65 +1048,154 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
           }`}
         >
           <span>{voiceEnabled ? '🔊' : '🔇'}</span>
-          <span>Voice Coach</span>
+          <span className="hidden sm:inline">Voice Coach</span>
         </button>
       </div>
 
-      {/* Exercise briefing card */}
-      {briefingShown && !cameraActive && (
-        <div className="w-full max-w-[680px]
-                        bg-white dark:bg-slate-900/80
-                        border border-slate-200 dark:border-slate-700/60
-                        rounded-2xl p-5">
-          <div className="flex items-start gap-4">
-            <div className={`w-10 h-10 shrink-0 rounded-xl flex items-center justify-center text-lg ${
-              currentExercise.profile === 'side'
-                ? 'bg-blue-100 dark:bg-blue-900/50 border border-blue-200 dark:border-blue-700/50 text-blue-600 dark:text-blue-400'
-                : 'bg-violet-100 dark:bg-violet-900/50 border border-violet-200 dark:border-violet-700/50 text-violet-600 dark:text-violet-400'
-            }`}>
-              {currentExercise.profile === 'side' ? '↔' : '⇅'}
-            </div>
-            <div className="flex-1 min-w-0">
-              <h3 className="text-slate-900 dark:text-white font-semibold text-base">{currentExercise.name}</h3>
-              <p className="text-slate-500 dark:text-gray-400 text-sm mt-1">{currentExercise.description}</p>
-
-              <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {[
-                  { icon: '📷', label: 'Camera', value: currentExercise.cameraOrientation },
-                  { icon: '🦴', label: 'Target Joint', value: currentExercise.targetJoint },
-                  { icon: '📐', label: 'ROM Thresholds', value: currentExercise.romThresholds },
-                ].map(({ icon, label, value }) => (
-                  <div key={label} className="bg-slate-100 dark:bg-slate-800/60 rounded-xl p-2.5">
-                    <div className="text-slate-400 dark:text-gray-500 text-xs mb-0.5">{icon} {label}</div>
-                    <div className="text-slate-700 dark:text-gray-200 text-xs font-medium">{value}</div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Video container — idle overlay intentionally stays dark (camera viewport) */}
-      <div className="video-container bg-gray-900">
+      {/* Camera viewport: compact preview when IDLE, full-screen fixed overlay when COUNTDOWN/ACTIVE */}
+      <div
+        className={
+          cameraActive
+            ? 'fixed inset-0 z-50 w-screen h-[100dvh] bg-black overflow-hidden'
+            : 'video-container bg-gray-900 w-full max-w-md aspect-[3/4] md:max-w-2xl md:aspect-[4/3]'
+        }
+      >
+        {/* Mirrored video & skeleton canvas with identical sizing for exact alignment */}
         <video
           ref={videoRef}
-          width={VIDEO_WIDTH}
-          height={VIDEO_HEIGHT}
           autoPlay
           playsInline
           muted
-          className="bg-black"
+          onLoadedMetadata={syncCanvasDimensions}
+          className="absolute inset-0 w-full h-full object-cover scale-x-[-1] bg-black"
         />
         <canvas
           ref={canvasRef}
-          width={VIDEO_WIDTH}
-          height={VIDEO_HEIGHT}
-          className="pointer-events-none"
+          width={DEFAULT_CANVAS_W}
+          height={DEFAULT_CANVAS_H}
+          className="absolute inset-0 w-full h-full object-cover scale-x-[-1] pointer-events-none"
         />
 
+        {/* Full-screen active HUD overlays */}
+        {cameraActive && (
+          <>
+            {/* Top Bar: Left status pill + Right giant rep counter */}
+            <div className="pointer-events-none absolute top-[max(0.75rem,env(safe-area-inset-top))] inset-x-3 sm:inset-x-5 z-20 flex items-start justify-between gap-3">
+              {/* Top-Left Pill */}
+              <div className="pointer-events-auto flex items-center gap-2.5 bg-black/55 backdrop-blur-md text-white border border-white/15 rounded-2xl px-3.5 py-2 shadow-lg max-w-[60%]">
+                <div className="min-w-0">
+                  <div className="text-emerald-400 font-bold text-xs sm:text-sm uppercase tracking-wider truncate">
+                    {currentExercise.name}
+                  </div>
+                  <div className="flex items-center gap-1.5 mt-0.5">
+                    <span
+                      className={`inline-block w-2 h-2 rounded-full ${
+                        isPaused
+                          ? 'bg-amber-400'
+                          : workoutState === 'COUNTDOWN'
+                            ? 'bg-slate-400'
+                            : 'bg-emerald-400 animate-pulse'
+                      }`}
+                    />
+                    <span className="text-xs font-semibold text-white/90 uppercase tracking-wide">
+                      {phaseLabel}
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setVoiceEnabled((v) => !v)}
+                  aria-label={voiceEnabled ? 'Mute voice coach' : 'Unmute voice coach'}
+                  className="w-8 h-8 shrink-0 rounded-xl bg-white/10 hover:bg-white/20
+                             flex items-center justify-center text-sm transition-colors"
+                >
+                  {voiceEnabled ? '🔊' : '🔇'}
+                </button>
+              </div>
+
+              {/* Top-Right Giant Rep Counter */}
+              <div className="bg-black/55 backdrop-blur-md text-white border-2 border-emerald-400/70 rounded-2xl px-4 sm:px-5 py-2 shadow-xl flex items-baseline gap-1.5 shrink-0">
+                <span className="text-5xl sm:text-6xl font-black text-white leading-none tabular-nums">
+                  {repCount}
+                </span>
+                <span className="text-lg sm:text-xl font-bold text-emerald-400 tabular-nums">
+                  / {targetReps}
+                </span>
+              </div>
+            </div>
+
+            {/* Center Overlay: 5s Setup Countdown OR Proximity/Visibility Pause */}
+            {workoutState === 'COUNTDOWN' && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/50 backdrop-blur-[2px] px-6 text-center">
+                <div className="text-8xl sm:text-9xl font-black text-emerald-400 drop-shadow-[0_4px_24px_rgba(0,0,0,0.9)] tabular-nums leading-none">
+                  {countdownSec}
+                </div>
+                <p className="mt-4 text-xl sm:text-2xl font-bold text-white drop-shadow">
+                  Step back into frame
+                </p>
+                <p className="mt-1 text-sm text-gray-200/90">
+                  Rep counting starts when countdown finishes
+                </p>
+              </div>
+            )}
+
+            {workoutState === 'ACTIVE' && isPaused && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center px-4">
+                <div className="bg-amber-400/95 text-black font-extrabold text-lg sm:text-xl px-6 py-3 rounded-2xl shadow-2xl border-2 border-amber-200">
+                  ⚠️ Paused: Step back
+                </div>
+              </div>
+            )}
+
+            {/* Bottom Dock: Telemetry Strip + Finish/Stop Actions */}
+            <div className="absolute inset-x-0 bottom-0 z-20 px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] flex flex-col items-center gap-2.5 bg-gradient-to-t from-black/75 via-black/40 to-transparent">
+              {/* Compact single-row translucent telemetry strip */}
+              <div className="w-full max-w-md bg-black/55 backdrop-blur-md text-white border border-white/15 rounded-2xl px-4 py-2 grid grid-cols-3 gap-2 text-center shadow-lg">
+                <div>
+                  <span className="text-[11px] uppercase tracking-wider text-white/60 block">FPS</span>
+                  <span className="text-sm sm:text-base font-bold tabular-nums">{telemetryDisplay.fps}</span>
+                </div>
+                <div className="border-x border-white/10">
+                  <span className="text-[11px] uppercase tracking-wider text-white/60 block">Elapsed</span>
+                  <span className="text-sm sm:text-base font-bold tabular-nums">
+                    {workoutState === 'COUNTDOWN' ? '00:00' : telemetryDisplay.elapsed}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[11px] uppercase tracking-wider text-white/60 block">Peak ROM</span>
+                  <span className="text-sm sm:text-base font-bold tabular-nums">
+                    {telemetryDisplay.peakRom > 0 ? `${telemetryDisplay.peakRom.toFixed(0)}°` : '—'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Side-by-side action buttons */}
+              <div className="w-full max-w-md flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleFinishSet}
+                  className="flex-1 flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-500
+                             text-white font-semibold text-sm sm:text-base rounded-xl px-4 py-3 shadow-lg transition-colors"
+                >
+                  ✓ Finish &amp; Save Set
+                </button>
+                <button
+                  type="button"
+                  onClick={handleManualStop}
+                  className="flex items-center justify-center gap-2 bg-red-600 hover:bg-red-500
+                             text-white font-semibold text-sm sm:text-base rounded-xl px-5 py-3 shadow-lg transition-colors"
+                >
+                  Stop
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* Idle / loading overlay with centered ▶ Start Workout inside placeholder */}
         {!cameraActive && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-gray-900/95 z-10">
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-gray-900/95 z-10 px-6 text-center">
             {loading ? (
               <>
                 <div className="loading-pulse text-emerald-400 mb-3">
@@ -779,91 +1209,53 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
             ) : initError ? (
               <>
                 <p className="text-red-400 text-sm text-center max-w-xs">{initError}</p>
-                <button onClick={() => void initModel()} className="mt-3 text-sm text-emerald-400 hover:text-emerald-300 underline">
+                <button
+                  type="button"
+                  onClick={() => void initModel()}
+                  className="mt-3 text-sm text-emerald-400 hover:text-emerald-300 underline"
+                >
                   Retry
                 </button>
               </>
             ) : (
               <>
-                <div className="text-gray-600 mb-3">
+                <div className="text-gray-500 mb-3">
                   <svg className="w-16 h-16" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1}
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.1}
                       d="M15.75 10.5l4.72-4.72a.75.75 0 011.28.53v11.38a.75.75 0 01-1.28.53l-4.72-4.72M4.5 18.75h9a2.25 2.25 0 002.25-2.25v-9A2.25 2.25 0 0013.5 5.25h-9A2.25 2.25 0 002.25 7.5v9A2.25 2.25 0 004.5 18.75z" />
                   </svg>
                 </div>
-                <p className="text-gray-500 text-sm">
-                  {modelReady ? 'AI ready · Press ' : 'Initialising model…'}
-                  {modelReady && <span className="text-gray-300 font-medium">Start Camera</span>}
-                  {modelReady && ' to begin'}
+                <p className="text-gray-300 text-sm font-medium mb-5">
+                  {modelReady ? 'AI ready · 5s setup countdown' : 'Initialising AI model…'}
                 </p>
+                <button
+                  type="button"
+                  onClick={() => void startCamera()}
+                  disabled={loading}
+                  className="flex items-center gap-2.5 bg-emerald-600 hover:bg-emerald-500
+                             disabled:bg-gray-700 disabled:text-gray-500
+                             text-white font-semibold text-base rounded-2xl px-8 py-3.5
+                             shadow-xl shadow-emerald-950/50 transition-colors"
+                >
+                  <span aria-hidden="true">▶</span>
+                  <span>Start Workout</span>
+                </button>
               </>
             )}
           </div>
         )}
       </div>
 
-      {/* Live telemetry bar */}
-      {cameraActive && (
-        <div className="w-full max-w-[680px] grid grid-cols-4 gap-3">
-          {[
-            { label: 'FPS',      value: String(telemetryDisplay.fps) },
-            { label: 'Elapsed',  value: telemetryDisplay.elapsed },
-            { label: 'Progress', value: `${telemetryDisplay.reps} / ${targetReps}` },
-            { label: 'Peak ROM', value: telemetryDisplay.peakRom > 0 ? `${telemetryDisplay.peakRom.toFixed(0)}°` : '—' },
-          ].map(({ label, value }) => (
-            <div key={label} className="bg-white dark:bg-gray-900/60
-                                        border border-slate-200 dark:border-gray-800
-                                        rounded-xl px-3 py-2.5 text-center">
-              <div className="text-slate-900 dark:text-white font-bold text-lg leading-tight">{value}</div>
-              <div className="text-slate-500 dark:text-gray-500 text-xs mt-0.5">{label}</div>
-            </div>
-          ))}
-        </div>
+      {/* Exercise Info Modal (opened via ⓘ) */}
+      {showInfoModal && (
+        <ExerciseInfoModal
+          exercise={currentExercise}
+          onClose={() => setShowInfoModal(false)}
+        />
       )}
 
-      {/* Control buttons */}
-      <div className="flex items-center gap-3 flex-wrap justify-center">
-        {!cameraActive ? (
-          <button
-            onClick={() => void startCamera()}
-            disabled={loading}
-            className="flex items-center gap-2 bg-emerald-700 hover:bg-emerald-600
-                       disabled:bg-slate-200 dark:disabled:bg-gray-700
-                       disabled:text-slate-400 dark:disabled:text-gray-500
-                       text-white font-semibold text-sm rounded-xl px-7 py-3 transition-colors"
-          >
-            <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
-              <path d="M6.3 2.841A1.5 1.5 0 004 4.12V15.88a1.5 1.5 0 002.3 1.279l9.344-5.88a1.5 1.5 0 000-2.558L6.3 2.84z" />
-            </svg>
-            Start Camera
-          </button>
-        ) : (
-          <>
-            <button
-              onClick={handleFinishSet}
-              className="flex items-center gap-2 bg-emerald-700 hover:bg-emerald-600
-                         text-white font-semibold text-sm rounded-xl px-5 py-3 transition-colors"
-            >
-              ✓ Finish &amp; Save Set
-            </button>
-            <button
-              onClick={stopCamera}
-              className="flex items-center gap-2 bg-red-600 hover:bg-red-500
-                         text-white font-semibold text-sm rounded-xl px-5 py-3 transition-colors"
-            >
-              <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
-                <path fillRule="evenodd"
-                  d="M2 10a8 8 0 1116 0 8 8 0 01-16 0zm5-2.25A.75.75 0 017.75 7h4.5a.75.75 0 01.75.75v4.5a.75.75 0 01-.75.75h-4.5a.75.75 0 01-.75-.75v-4.5z"
-                  clipRule="evenodd" />
-              </svg>
-              Stop Camera
-            </button>
-          </>
-        )}
-      </div>
-
-      {/* Save session modal */}
-      {showModal && snapshotRef.current && (
+      {/* Post-Set Pain Modal */}
+      {showSaveModal && snapshotRef.current && (
         <SaveSessionModal
           snapshot={snapshotRef.current}
           exerciseName={EXERCISES[snapshotRef.current.exerciseIdx]?.name ?? ''}
