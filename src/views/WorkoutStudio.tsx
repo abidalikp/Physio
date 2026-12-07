@@ -25,15 +25,20 @@ import { ExerciseInfoModal } from '../components/ExerciseInfoModal';
 // ── Types & Constants ──────────────────────────────────────────
 
 export type WorkoutState = 'IDLE' | 'COUNTDOWN' | 'ACTIVE' | 'COMPLETED';
+export type CameraFacing = 'user' | 'environment';
 
-const DEFAULT_CANVAS_W = 720;
-const DEFAULT_CANVAS_H = 1280;
+interface ZoomCapabilities extends MediaTrackCapabilities {
+  zoom?: { min?: number; max?: number; step?: number };
+}
+
+const DEFAULT_CANVAS_W = 960;
+const DEFAULT_CANVAS_H = 720;
 
 const COUNTDOWN_SECONDS = 5;
 const EMA_ALPHA = 0.3;
 const DEBOUNCE_MS = 250;
 const VISIBILITY_THRESHOLD = 0.6;
-const SHOULDER_PROXIMITY_RATIO = 0.5;
+const SHOULDER_PROXIMITY_RATIO = 0.65;
 
 const VISION_WASM_CDN =
   'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
@@ -211,6 +216,9 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
   const [modelReady, setModelReady]             = useState(false);
   const [initError, setInitError]               = useState<string | null>(null);
   const [voiceEnabled, setVoiceEnabled]         = useState(true);
+  const [cameraFacing, setCameraFacing]         = useState<CameraFacing>('user');
+  const [switchingCamera, setSwitchingCamera]   = useState(false);
+  const [videoDims, setVideoDims]               = useState({ width: DEFAULT_CANVAS_W, height: DEFAULT_CANVAS_H });
   const [showInfoModal, setShowInfoModal]       = useState(false);
   const [showSaveModal, setShowSaveModal]       = useState(false);
   const [telemetryDisplay, setTelemetryDisplay] = useState({ fps: 0, elapsed: '00:00', peakRom: 0 });
@@ -219,6 +227,8 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
 
   // ── High-frequency refs (NEVER trigger React re-render) ──────
   const workoutStateRef      = useRef<WorkoutState>('IDLE');
+  const cameraFacingRef      = useRef<CameraFacing>('user');
+  const switchingCameraRef   = useRef(false);
   const countdownEndRef      = useRef(0);
   const lastCountdownRef     = useRef(COUNTDOWN_SECONDS);
   const repsRef              = useRef(0);
@@ -303,6 +313,7 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
       if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
         canvas.width  = video.videoWidth;
         canvas.height = video.videoHeight;
+        setVideoDims({ width: video.videoWidth, height: video.videoHeight });
       }
     }
   }, []);
@@ -443,11 +454,13 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
   const drawHUD = useCallback((ctx: CanvasRenderingContext2D, w: number, h: number) => {
     const exercise = EXERCISES[selectedExerciseRef.current]!;
 
-    // Canvas is CSS-mirrored via scale-x-[-1]; flip X back inside drawHUD
-    // so text labels render forward and readable.
+    // Front camera canvas is CSS-mirrored via scale-x-[-1]; flip X back
+    // inside drawHUD so text labels render forward and readable.
     ctx.save();
-    ctx.translate(w, 0);
-    ctx.scale(-1, 1);
+    if (cameraFacingRef.current === 'user') {
+      ctx.translate(w, 0);
+      ctx.scale(-1, 1);
+    }
 
     const fontScale = Math.max(1, w / 640);
     // Reserve space at bottom for the full-screen telemetry + action button dock
@@ -863,26 +876,54 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
   // 7. Camera start & cleanup
   // ══════════════════════════════════════════════════════════════
 
-  const startCamera = useCallback(async () => {
-    if (!poseLandmarkerRef.current) {
-      await initModel();
-      if (!poseLandmarkerRef.current) return;
-    }
-    try {
+  const acquireCameraStream = useCallback(
+    async (facing: CameraFacing) => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          facingMode: 'user',
+          facingMode: facing,
+          aspectRatio: { ideal: 4 / 3 },
           width:  { ideal: DEFAULT_CANVAS_W },
           height: { ideal: DEFAULT_CANVAS_H },
         },
         audio: false,
       });
+
+      // Request widest optical/digital zoom supported (e.g. Android Chrome)
+      const track = stream.getVideoTracks()[0];
+      if (track) {
+        const caps = track.getCapabilities?.() as ZoomCapabilities | undefined;
+        if (caps?.zoom?.min !== undefined) {
+          await track
+            .applyConstraints({
+              advanced: [{ zoom: caps.zoom.min }] as unknown as MediaTrackConstraintSet[],
+            })
+            .catch(() => {});
+        }
+      }
+
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
         syncCanvasDimensions();
       }
+      lastVideoTimeRef.current = -1;
+    },
+    [syncCanvasDimensions],
+  );
+
+  const startCamera = useCallback(async () => {
+    if (!poseLandmarkerRef.current) {
+      await initModel();
+      if (!poseLandmarkerRef.current) return;
+    }
+    try {
+      await acquireCameraStream(cameraFacingRef.current);
 
       // Reset all tracking refs before entering COUNTDOWN
       repsRef.current           = 0;
@@ -895,7 +936,6 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
       candidateSinceRef.current = 0;
       peakRomRef.current        = 0;
       pausedRef.current         = false;
-      lastVideoTimeRef.current  = -1;
       fpsCountRef.current       = 0;
       fpsTimestampRef.current   = performance.now();
       countdownEndRef.current   = Date.now() + COUNTDOWN_SECONDS * 1000;
@@ -917,7 +957,55 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
       setWorkoutState('IDLE');
       feedbackRef.current = 'Camera access denied. Check browser permissions.';
     }
-  }, [initModel, renderLoop, speak, syncCanvasDimensions]);
+  }, [acquireCameraStream, initModel, renderLoop, speak]);
+
+  const handleFlipCamera = useCallback(async () => {
+    if (switchingCameraRef.current) return;
+    if (workoutStateRef.current !== 'COUNTDOWN' && workoutStateRef.current !== 'ACTIVE') return;
+
+    switchingCameraRef.current = true;
+    setSwitchingCamera(true);
+
+    const nextFacing: CameraFacing =
+      cameraFacingRef.current === 'user' ? 'environment' : 'user';
+    cameraFacingRef.current = nextFacing;
+    setCameraFacing(nextFacing);
+
+    // Pause RAF while swapping tracks; preserve rep count, timer & peak ROM
+    if (rafIdRef.current) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = 0;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+
+    try {
+      await acquireCameraStream(nextFacing);
+      smoothedAngleRef.current  = null;
+      smoothedDistRef.current   = null;
+      candidatePhaseRef.current = null;
+      candidateSinceRef.current = 0;
+      feedbackRef.current       = 'Camera flipped — resume position';
+    } catch (err) {
+      console.error('Failed to flip camera:', err);
+      // Revert to previous facing mode if rear/front switch failed
+      const fallbackFacing: CameraFacing = nextFacing === 'user' ? 'environment' : 'user';
+      cameraFacingRef.current = fallbackFacing;
+      setCameraFacing(fallbackFacing);
+      try {
+        await acquireCameraStream(fallbackFacing);
+      } catch {
+        feedbackRef.current = 'Could not switch camera';
+      }
+    } finally {
+      switchingCameraRef.current = false;
+      setSwitchingCamera(false);
+      if (workoutStateRef.current === 'COUNTDOWN' || workoutStateRef.current === 'ACTIVE') {
+        rafIdRef.current = requestAnimationFrame(renderLoop);
+      }
+    }
+  }, [acquireCameraStream, renderLoop]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -1056,25 +1144,42 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
       <div
         className={
           cameraActive
-            ? 'fixed inset-0 z-50 w-screen h-[100dvh] bg-black overflow-hidden'
+            ? 'fixed inset-0 z-50 w-screen h-[100dvh] bg-black flex items-center justify-center overflow-hidden'
             : 'video-container bg-gray-900 w-full max-w-md aspect-[3/4] md:max-w-2xl md:aspect-[4/3]'
         }
       >
-        {/* Mirrored video & skeleton canvas with identical sizing for exact alignment */}
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted
-          onLoadedMetadata={syncCanvasDimensions}
-          className="absolute inset-0 w-full h-full object-cover scale-x-[-1] bg-black"
-        />
-        <canvas
-          ref={canvasRef}
-          width={DEFAULT_CANVAS_W}
-          height={DEFAULT_CANVAS_H}
-          className="absolute inset-0 w-full h-full object-cover scale-x-[-1] pointer-events-none"
-        />
+        {/* Aspect-matched inner wrapper + object-contain so 100% of sensor FOV is visible */}
+        <div
+          style={
+            cameraActive
+              ? { aspectRatio: `${videoDims.width} / ${videoDims.height}` }
+              : undefined
+          }
+          className={
+            cameraActive
+              ? 'relative max-w-full max-h-full w-full h-full flex items-center justify-center'
+              : 'relative w-full h-full'
+          }
+        >
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            onLoadedMetadata={syncCanvasDimensions}
+            className={`absolute inset-0 w-full h-full object-contain bg-black ${
+              cameraFacing === 'user' ? 'scale-x-[-1]' : ''
+            }`}
+          />
+          <canvas
+            ref={canvasRef}
+            width={DEFAULT_CANVAS_W}
+            height={DEFAULT_CANVAS_H}
+            className={`absolute inset-0 w-full h-full object-contain pointer-events-none ${
+              cameraFacing === 'user' ? 'scale-x-[-1]' : ''
+            }`}
+          />
+        </div>
 
         {/* Full-screen active HUD overlays */}
         {cameraActive && (
@@ -1082,7 +1187,7 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
             {/* Top Bar: Left status pill + Right giant rep counter */}
             <div className="pointer-events-none absolute top-[max(0.75rem,env(safe-area-inset-top))] inset-x-3 sm:inset-x-5 z-20 flex items-start justify-between gap-3">
               {/* Top-Left Pill */}
-              <div className="pointer-events-auto flex items-center gap-2.5 bg-black/55 backdrop-blur-md text-white border border-white/15 rounded-2xl px-3.5 py-2 shadow-lg max-w-[60%]">
+              <div className="pointer-events-auto flex items-center gap-2 bg-black/55 backdrop-blur-md text-white border border-white/15 rounded-2xl px-3.5 py-2 shadow-lg max-w-[65%]">
                 <div className="min-w-0">
                   <div className="text-emerald-400 font-bold text-xs sm:text-sm uppercase tracking-wider truncate">
                     {currentExercise.name}
@@ -1102,6 +1207,18 @@ export function WorkoutStudio({ targetReps, onSessionSaved }: WorkoutStudioProps
                     </span>
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleFlipCamera()}
+                  disabled={switchingCamera}
+                  aria-label="Flip front or rear camera"
+                  title={cameraFacing === 'user' ? 'Switch to rear camera' : 'Switch to front camera'}
+                  className="w-8 h-8 shrink-0 rounded-xl bg-white/10 hover:bg-white/20
+                             disabled:opacity-50 flex items-center justify-center text-sm transition-colors"
+                >
+                  🔄
+                </button>
 
                 <button
                   type="button"
