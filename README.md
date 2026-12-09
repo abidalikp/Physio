@@ -1,4 +1,4 @@
-# PhysioEdge AI 🧘‍♂️🤖
+# Phyxo 🧘‍♂️🤖
 
 Zero-Cloud Edge AI Physical Therapy Web Application for back pain rehabilitation powered by React 18, Vite, TypeScript, and MediaPipe PoseLandmarker running on-device via WebAssembly/WebGPU.
 

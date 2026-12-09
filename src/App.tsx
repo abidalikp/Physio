@@ -1,5 +1,5 @@
 // ──────────────────────────────────────────────────────────────
-// App.tsx — PhysioEdge AI  •  Multi-view application shell
+// App.tsx — Phyxo  •  Multi-view application shell
 //
 // • 100% client-side: no backend, no cloud, no video uploads.
 // • Orchestrates 3 views: Workout Studio, Progress, Profile.
@@ -74,10 +74,9 @@ export default function App() {
         <div className="max-w-3xl mx-auto px-4 py-3 flex items-center justify-between gap-4">
           {/* Brand */}
           <div className="flex items-center gap-2 shrink-0">
-            <span className="text-xl font-extrabold tracking-tight">
-              <span className="text-emerald-600 dark:text-emerald-400">Physio</span>
-              <span className="text-slate-900 dark:text-white">Edge</span>
-              <span className="text-slate-400 dark:text-gray-500 text-sm font-medium ml-1">AI</span>
+            <span className="text-xl font-extrabold tracking-tight flex items-center gap-1.5">
+              {/* <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" aria-hidden="true" /> */}
+              <span className="text-emerald-600 dark:text-emerald-400">Phyxo</span>
             </span>
           </div>
 
@@ -143,7 +142,7 @@ export default function App() {
       {/* ── Footer ───────────────────────────────────────────── */}
       <footer className="mt-auto py-4 text-center">
         <p className="text-slate-400 dark:text-gray-700 text-xs">
-          PhysioEdge AI · All processing runs locally in your browser · No data leaves your device
+          Phyxo · All processing runs locally in your browser · No data leaves your device
         </p>
       </footer>
     </div>

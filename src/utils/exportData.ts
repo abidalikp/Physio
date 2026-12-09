@@ -20,7 +20,7 @@ export function exportJSON(sessions: WorkoutSession[]): void {
   const ts = new Date().toISOString().slice(0, 10);
   downloadFile(
     JSON.stringify(sessions, null, 2),
-    `physioedge-sessions-${ts}.json`,
+    `phyxo-workout-history-${ts}.json`,
     'application/json',
   );
 }
@@ -48,7 +48,7 @@ export function exportCSV(sessions: WorkoutSession[]): void {
   const ts = new Date().toISOString().slice(0, 10);
   downloadFile(
     [header, ...rows].join('\n'),
-    `physioedge-sessions-${ts}.csv`,
+    `phyxo-workout-history-${ts}.csv`,
     'text/csv',
   );
 }
@@ -76,6 +76,6 @@ export function buildClinicianReport(
     `Last 7 Days: ${last7.length} sessions completed (${totalReps} total reps) | ` +
     `Avg Peak ROM: ${avgRom > 0 ? `${avgRom}°` : 'N/A'} | ` +
     `Latest Pain Score: ${latestPain}/10. ` +
-    `Verified via Zero-Cloud Edge AI.`
+    `Verified via Phyxo Zero-Cloud Edge AI.`
   );
 }

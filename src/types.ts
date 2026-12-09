@@ -1,5 +1,5 @@
 // ──────────────────────────────────────────────────────────────
-// types.ts — Shared type definitions for PhysioEdge AI
+// types.ts — Shared type definitions for Phyxo
 // ──────────────────────────────────────────────────────────────
 
 /** A 2-D point (normalised 0-1 from MediaPipe). */
